@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="da">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cognitive Benchmark</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #0a0a0a;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            font-family: 'Courier New', monospace;
+            color: #888;
+        }
+        h1 { margin-bottom: 8px; font-size: 1.2rem; color: #666; }
+        .info { font-size: 0.75rem; margin-bottom: 12px; opacity: 0.6; }
+        canvas { border: 1px solid #333; }
+        .win-message {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(0,255,0,0.1);
+            padding: 30px;
+            border-radius: 10px;
+            text-align: center;
+            display: none;
+            border: 1px solid #0f0;
+            color: #0f0;
+        }
+    </style>
+</head>
+<body>
+    <h1>Cognitive Benchmark</h1>
+    <div class="info">← → rotate ±40° | ↑ ↓ move | R reset</div>
+    <canvas id="canvas" width="400" height="400"></canvas>
+    <div class="win-message" id="winMsg">
+        <h2>SUCCESS</h2>
+        <p>Press R to restart</p>
+    </div>
+
+    <script>
+    (function() {
+        // === CONFIG ===
+        const CONFIG = {
+            sensorDim: 400,
+            fieldSize: 20,
+            gridSize: 10,
+            rfSize: 25,
+            rfOverlap: 0.4,
+            valencePop: 30,
+            wallPop: 40,
+            orientPop: 30,
+            rotationStep: 40
+        };
+
+        // === SEEDED RANDOM ===
+        const RNG = {
+            seed: 42,
+            random() {
+                this.seed = (this.seed * 16807) % 2147483647;
+                return (this.seed - 1) / 2147483646;
+            },
+            randInt(min, max) {
+                return Math.floor(this.random() * (max - min)) + min;
+            },
+            normal() {
+                const u1 = this.random(), u2 = this.random();
+                return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+            },
+            permutation(n) {
+                const arr = Array.from({length: n}, (_, i) => i);
+                for (let i = n - 1; i > 0; i--) {
+                    const j = this.randInt(0, i + 1);
+                    [arr[i], arr[j]] = [arr[j], arr[i]];
+                }
+                return arr;
+            },
+            sample(arr, n) {
+                const copy = [...arr], result = [];
+                for (let i = 0; i < Math.min(n, arr.length); i++) {
+                    const idx = this.randInt(0, copy.length);
+                    result.push(copy.splice(idx, 1)[0]);
+                }
+                return result;
+            }
+        };
+
+        // === ENCODING ===
+        const Encoding = {
+            receptiveFields: new Map(),
+            warmNeurons: [],
+            coldNeurons: [],
+            wallNeurons: [],
+            facingWarmNeurons: [],
+            facingColdNeurons: [],
+
+            init() {
+                this.generateReceptiveFields();
+                this.generatePopulations();
+            },
+
+            generateReceptiveFields() {
+                const { gridSize, sensorDim, rfSize, rfOverlap } = CONFIG;
+                const nPos = gridSize * gridSize;
+
+                // Base fields
+                for (let pos = 0; pos < nPos; pos++) {
+                    const center = Math.floor((pos / nPos) * sensorDim);
+                    const indices = new Set();
+                    for (let i = 0; i < rfSize; i++) {
+                        const offset = Math.floor(RNG.normal() * (rfSize / 2));
+                        const idx = ((center + offset) % sensorDim + sensorDim) % sensorDim;
+                        indices.add(idx);
+                    }
+                    this.receptiveFields.set(pos, Array.from(indices));
+                }
+
+                // Add neighbor overlap
+                for (let pos = 0; pos < nPos; pos++) {
+                    const x = pos % gridSize, y = Math.floor(pos / gridSize);
+                    const current = new Set(this.receptiveFields.get(pos));
+
+                    for (const [dx, dy] of [[-1,0], [1,0], [0,-1], [0,1]]) {
+                        const nx = x + dx, ny = y + dy;
+                        if (nx >= 0 && nx < gridSize && ny >= 0 && ny < gridSize) {
+                            const neighborRF = this.receptiveFields.get(ny * gridSize + nx) || [];
+                            const shared = RNG.sample(neighborRF, Math.floor(neighborRF.length * rfOverlap));
+                            shared.forEach(s => current.add(s));
+                        }
+                    }
+                    this.receptiveFields.set(pos, Array.from(current));
+                }
+            },
+
+            generatePopulations() {
+                const { sensorDim, valencePop, wallPop, orientPop } = CONFIG;
+                const perm = RNG.permutation(sensorDim);
+                let offset = 0;
+                this.warmNeurons = perm.slice(offset, offset += valencePop);
+                this.coldNeurons = perm.slice(offset, offset += valencePop);
+                this.wallNeurons = perm.slice(offset, offset += wallPop);
+                this.facingWarmNeurons = perm.slice(offset, offset += orientPop);
+                this.facingColdNeurons = perm.slice(offset, offset += orientPop);
+            },
+
+            encode(posIdx, zDir, zWall, zFacing) {
+                const activation = new Float32Array(CONFIG.sensorDim);
+                
+                // Position
+                const rf = this.receptiveFields.get(posIdx) || [];
+                for (const idx of rf) activation[idx] = 1.0;
+                
+                // Movement valence (last move was good/bad)
+                const valenceNeurons = zDir === 0 ? this.warmNeurons : this.coldNeurons;
+                for (const idx of valenceNeurons) activation[idx] = 1.0;
+                
+                // Orientation (facing toward/away from goal)
+                const facingNeurons = zFacing === 0 ? this.facingWarmNeurons : this.facingColdNeurons;
+                for (const idx of facingNeurons) activation[idx] = 1.0;
+                
+                // Wall
+                if (zWall === 1) {
+                    for (const idx of this.wallNeurons) activation[idx] = 1.0;
+                }
+                
+                return activation;
+            }
+        };
+
+        // === ENVIRONMENT ===
+        const Env = {
+            player: { x: 5, y: 5, angle: 0 },
+            target: null,
+            zDir: 0,
+            zWall: 0,
+            zFacing: 0,
+
+            corners: [
+                {x: 0, y: CONFIG.gridSize - 1, name: 'NW'},
+                {x: CONFIG.gridSize - 1, y: CONFIG.gridSize - 1, name: 'NE'},
+                {x: CONFIG.gridSize - 1, y: 0, name: 'SE'},
+                {x: 0, y: 0, name: 'SW'}
+            ],
+
+            init() {
+                this.target = this.corners[Math.floor(Math.random() * 4)];
+                this.zWall = this.isAtRelevantWall() ? 1 : 0;
+                this.updateFacing();
+            },
+
+            reset() {
+                this.player = { x: 5, y: 5, angle: 0 };
+                this.target = this.corners[Math.floor(Math.random() * 4)];
+                this.zDir = 0;
+                this.zWall = this.isAtRelevantWall() ? 1 : 0;
+                this.updateFacing();
+            },
+
+            distance(x = this.player.x, y = this.player.y) {
+                return Math.abs(x - this.target.x) + Math.abs(y - this.target.y);
+            },
+
+            isAtRelevantWall(x = this.player.x, y = this.player.y) {
+                const { gridSize } = CONFIG;
+                switch (this.target.name) {
+                    case 'NW': return x === 0 || y === gridSize - 1;
+                    case 'NE': return x === gridSize - 1 || y === gridSize - 1;
+                    case 'SE': return x === gridSize - 1 || y === 0;
+                    case 'SW': return x === 0 || y === 0;
+                }
+            },
+
+            updateFacing() {
+                // Calculate angle to target
+                const dx = this.target.x - this.player.x;
+                const dy = this.target.y - this.player.y;
+                const angleToTarget = Math.atan2(dy, dx) * 180 / Math.PI;
+                
+                // Normalize angles to 0-360
+                const playerAngle = ((this.player.angle % 360) + 360) % 360;
+                const targetAngle = ((angleToTarget % 360) + 360) % 360;
+                
+                // Calculate difference
+                let diff = Math.abs(playerAngle - targetAngle);
+                if (diff > 180) diff = 360 - diff;
+                
+                // zFacing: 0 = facing toward (within 90°), 1 = facing away
+                this.zFacing = diff <= 90 ? 0 : 1;
+            },
+
+            move(forward = true) {
+                const { gridSize } = CONFIG;
+                const oldX = this.player.x, oldY = this.player.y;
+                const rad = this.player.angle * Math.PI / 180;
+                const dir = forward ? 1 : -1;
+                
+                this.player.x = Math.max(0, Math.min(gridSize - 1, 
+                    oldX + dir * Math.round(Math.cos(rad))));
+                this.player.y = Math.max(0, Math.min(gridSize - 1, 
+                    oldY + dir * Math.round(Math.sin(rad))));
+
+                // Update movement feedback
+                const dOld = this.distance(oldX, oldY);
+                const dNew = this.distance();
+                if (dNew < dOld) this.zDir = 0;
+                else if (dNew > dOld) this.zDir = 1;
+                this.zWall = this.isAtRelevantWall() ? 1 : 0;
+                this.updateFacing();
+            },
+
+            rotate(dir) {
+                this.player.angle = (this.player.angle + dir * CONFIG.rotationStep + 360) % 360;
+                this.updateFacing();
+            },
+
+            get posIdx() {
+                return this.player.y * CONFIG.gridSize + this.player.x;
+            },
+
+            get isWin() {
+                return this.player.x === this.target.x && 
+                       this.player.y === this.target.y && 
+                       this.zWall === 1;
+            }
+        };
+
+        // === RENDERER ===
+        const Renderer = {
+            canvas: null,
+            ctx: null,
+
+            init() {
+                this.canvas = document.getElementById('canvas');
+                this.ctx = this.canvas.getContext('2d');
+            },
+
+            render() {
+                const { ctx, canvas } = this;
+                const { fieldSize, sensorDim } = CONFIG;
+                const cellW = canvas.width / fieldSize;
+                const cellH = canvas.height / fieldSize;
+
+                ctx.fillStyle = '#050505';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+                const activation = Encoding.encode(Env.posIdx, Env.zDir, Env.zWall, Env.zFacing);
+
+                for (let i = 0; i < fieldSize; i++) {
+                    for (let j = 0; j < fieldSize; j++) {
+                        const idx = j * fieldSize + i;
+                        const act = activation[idx] || 0;
+                        
+                        if (act > 0.01) {
+                            const [r, g, b] = this.getNeuronColor(idx);
+                            ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${act * 0.9})`;
+                            ctx.beginPath();
+                            ctx.arc(
+                                i * cellW + cellW / 2,
+                                j * cellH + cellH / 2,
+                                cellW * 0.4 * act + 2,
+                                0, Math.PI * 2
+                            );
+                            ctx.fill();
+                        }
+                    }
+                }
+
+                if (Env.isWin) {
+                    document.getElementById('winMsg').style.display = 'block';
+                }
+            },
+
+            getNeuronColor(idx) {
+                // Movement feedback
+                if (Encoding.warmNeurons.includes(idx)) return [255, 80, 80];      // red - moved closer
+                if (Encoding.coldNeurons.includes(idx)) return [80, 80, 255];      // blue - moved away
+                // Orientation feedback
+                if (Encoding.facingWarmNeurons.includes(idx)) return [255, 150, 50];  // orange - facing toward
+                if (Encoding.facingColdNeurons.includes(idx)) return [50, 150, 255];  // cyan - facing away
+                // Wall
+                if (Encoding.wallNeurons.includes(idx)) return [255, 255, 80];     // yellow - at wall
+                // Position
+                return [200, 200, 200];
+            }
+        };
+
+        // === INPUT ===
+        function handleInput(e) {
+            switch(e.key) {
+                case 'ArrowLeft':  Env.rotate(-1); break;
+                case 'ArrowRight': Env.rotate(1); break;
+                case 'ArrowUp':    Env.move(true); break;
+                case 'ArrowDown':  Env.move(false); break;
+                case 'r': case 'R':
+                    Env.reset();
+                    document.getElementById('winMsg').style.display = 'none';
+                    break;
+                default: return;
+            }
+            e.preventDefault();
+            Renderer.render();
+        }
+
+        // === INIT ===
+        Encoding.init();
+        Env.init();
+        Renderer.init();
+        Renderer.render();
+        document.addEventListener('keydown', handleInput);
+    })();
+    </script>
+</body>
+</html>
